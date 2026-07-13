@@ -172,9 +172,8 @@ train_dataloader = dict(
 
 runner = dict(
     type='FSDPTrainRunner',
-    max_epochs=10,
-    learning_rate=1e-5,
-    weight_decay=1e-5,
+    max_epochs=8,
+    optimizer=dict(lr=1e-5, type='AdamW', weight_decay=1e-5),
     max_grad_norm=1.0,
     collator=dict(
         type='DictCollator',
@@ -199,8 +198,10 @@ runner = dict(
         grad_accumulation_steps=1,
         window_size=1,
     ),
-    lr_scheduler_type='linear-warmup+cosine-decay',
-    warmup_ratio=0.05,
+    lr_scheduler=dict(
+        type='linear-warmup+cosine-decay',
+        warmup_ratio=0.05,
+    ),
     enable_gradient_checkpointing=True,
     enable_mixed_precision_training=True,
     mixed_precision_dtype='bf16',

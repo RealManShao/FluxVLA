@@ -218,8 +218,7 @@ train_dataloader = dict(
 runner = dict(
     type='FSDPTrainRunner',
     max_epochs=24,
-    learning_rate=2e-5,
-    weight_decay=0.0,
+    optimizer=dict(lr=2e-5, type='AdamW', weight_decay=0.0),
     max_grad_norm=1.0,
     sampler=None,
     collator=dict(
@@ -236,8 +235,7 @@ runner = dict(
         run_dir='work_dirs',
         grad_accumulation_steps=1,
         window_size=1),
-    lr_scheduler_type='constant',
-    warmup_ratio=0.0,
+    lr_scheduler=dict(type='constant'),
     enable_gradient_checkpointing=False,
     enable_mixed_precision_training=True,
     mixed_precision_dtype='bf16',
@@ -270,6 +268,7 @@ eval = dict(
                 image_mean=[0.48145466, 0.4578275, 0.40821073],
                 image_std=[0.26862954, 0.26130258, 0.27577711],
                 img_key='pixel_values',
+                exact_resize_size=(224, 224),
                 to_tensor=True),
             dict(
                 type='LiberoPromptFromInputs',

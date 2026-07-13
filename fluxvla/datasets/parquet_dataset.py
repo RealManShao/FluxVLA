@@ -13,8 +13,9 @@
 # limitations under the License.
 import json
 import os
+import shlex
 from collections import deque
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import torch
@@ -26,6 +27,9 @@ from fluxvla.engines import DATASETS, build_transform_from_cfg
 
 @DATASETS.register_module()
 class ParquetDataset(Dataset):
+    VERSION_FILE = 'meta/fluxvla_dataset_version.json'
+    HF_REPO_ID = 'limxdynamics/FluxVLAData'
+    HF_REVISION = 'main'
 
     def __init__(self,
                  data_root_path: Union[str, List[str]],
@@ -35,7 +39,12 @@ class ParquetDataset(Dataset):
                  use_delta: bool = False,
                  statistic_name: str = 'private',
                  window_start_idx: int = 1,
-                 frame_window_size: int = 1) -> None:
+                 frame_window_size: int = 1,
+                 frame_sample_stride: int = 1,
+                 train_episode_fraction: float = 1.0,
+                 repeat_to_full_length: bool = False,
+                 expose_index: bool = False,
+                 expected_dataset_version: Optional[str] = None) -> None:
         """Initialize the Parquet dataset.
 
         Args:
@@ -62,8 +71,31 @@ class ParquetDataset(Dataset):
                 Defaults to 'private'.
             window_start_idx (int): Start index for the action window.
                 Defaults to 1.
+            frame_window_size (int): Number of video frames to expose via
+                ``frame_timestamps``. Defaults to 1 (single current frame).
+            frame_sample_stride (int): Stride (in dataset rows) between the
+                sampled video frames. Defaults to 1 (consecutive frames).
+                Increase this when the sampled frames should span a longer
+                temporal window:
+                ``(frame_window_size - 1) * frame_sample_stride`` rows.
+            train_episode_fraction (float): Fraction of episodes to sample
+                from each data root, preserving original episode order.
+                Defaults to 1.0.
+            repeat_to_full_length (bool): If True, repeat the selected
+                episode subset so `__len__` remains the full dataset length.
+                This keeps epoch length based on full statistics while
+                sampling only the selected train episode fraction.
+            expose_index (bool): Whether to add the concatenated dataset index
+                to each raw sample before transforms. This is useful for
+                offline sample-weight transforms such as SARM RA-BC.
+                Defaults to False.
+            expected_dataset_version (str, optional): Expected FluxVLA dataset
+                content version. If omitted, no version check is performed so
+                existing local datasets remain usable.
         """
         super().__init__()
+        if not 0 < train_episode_fraction <= 1:
+            raise ValueError('train_episode_fraction must be in (0, 1].')
         self.action_window_size = action_window_size
         if isinstance(data_root_path, str):
             data_root_path = [data_root_path]
@@ -78,12 +110,16 @@ class ParquetDataset(Dataset):
         all_episodes = []
         info_list = []
 
-        for root in meta_root:
+        for dataset_root, root in zip(data_root_path, meta_root):
             info_path = os.path.join(root, 'info.json')
             assert os.path.exists(info_path), \
                 f'Metadata file not found at {info_path}'
             with open(os.path.join(root, 'info.json'), 'rb') as f:
                 info_list.append(json.load(f))
+            if expected_dataset_version is not None:
+                self._verify_dataset_version(
+                    dataset_root=dataset_root,
+                    expected_dataset_version=expected_dataset_version)
 
             stats_path = os.path.join(root, 'episodes_stats.jsonl')
             assert os.path.exists(stats_path), \
@@ -121,18 +157,107 @@ class ParquetDataset(Dataset):
         # Compute cumulative sizes for fast index lookup
         self.dataset_cumulative_sizes = np.cumsum([0] + dataset_sizes)
         self.dataset = hf_dataset
+        self.full_length = len(self.dataset)
+        self.sample_indices = self._build_sample_indices(
+            train_episode_fraction)
+        self.effective_length = (
+            self.full_length
+            if repeat_to_full_length else len(self.sample_indices))
         self.transforms = list()
         self.action_key = action_key
         self.use_delta = use_delta
         self.statistic_name = statistic_name
         self.window_start_idx = window_start_idx
         self.frame_window_size = frame_window_size
+        self.frame_sample_stride = frame_sample_stride
+        self.expose_index = expose_index
         for transform in transforms:
             self.transforms.append(build_transform_from_cfg(transform))
 
+    @staticmethod
+    def _read_dataset_version(path: str) -> Optional[str]:
+        with open(path, 'r', encoding='utf-8') as f:
+            raw_version = f.read().strip()
+        if not raw_version:
+            return None
+
+        try:
+            version_data = json.loads(raw_version)
+        except json.JSONDecodeError:
+            return raw_version
+
+        if isinstance(version_data, dict):
+            version = version_data.get('fluxvla_dataset_version',
+                                       version_data.get('version'))
+            return str(version) if version is not None else None
+        if isinstance(version_data, str):
+            return version_data
+        return str(version_data)
+
+    @classmethod
+    def _dataset_refresh_command(cls, dataset_root: str) -> str:
+        normalized_root = dataset_root.rstrip(os.sep)
+        local_dir = os.path.dirname(normalized_root) or '.'
+        remote_dir = os.path.basename(normalized_root)
+        return (f'rm -rf {shlex.quote(dataset_root)}\n'
+                f'huggingface-cli download {shlex.quote(cls.HF_REPO_ID)} \\\n'
+                '  --repo-type dataset \\\n'
+                f'  --revision {shlex.quote(cls.HF_REVISION)} \\\n'
+                f'  --include {shlex.quote(remote_dir + "/*")} \\\n'
+                f'  --local-dir {shlex.quote(local_dir)}')
+
+    def _verify_dataset_version(self, dataset_root: str,
+                                expected_dataset_version: str) -> None:
+        version_path = os.path.join(dataset_root, self.VERSION_FILE)
+        refresh_command = self._dataset_refresh_command(dataset_root)
+
+        if not os.path.exists(version_path):
+            raise RuntimeError(
+                f'Dataset version file not found at {version_path}. '
+                f'Expected FluxVLA dataset version '
+                f'{expected_dataset_version}.\n\n'
+                f'Please refresh the dataset with:\n\n{refresh_command}')
+
+        dataset_version = self._read_dataset_version(version_path)
+        if dataset_version != expected_dataset_version:
+            raise RuntimeError(
+                f'Dataset version mismatch for {dataset_root}. '
+                f'Expected FluxVLA dataset version '
+                f'{expected_dataset_version}, but found '
+                f'{dataset_version or "missing"} in {version_path}.\n\n'
+                f'Please refresh the dataset with:\n\n{refresh_command}')
+
+    def _build_sample_indices(self, episode_fraction: float) -> np.ndarray:
+        if episode_fraction == 1.0:
+            return np.arange(self.full_length, dtype=np.int64)
+
+        episode_indices = list(self.dataset['episode_index'])
+        sample_indices = []
+        for start, end in zip(self.dataset_cumulative_sizes[:-1],
+                              self.dataset_cumulative_sizes[1:]):
+            start, end = int(start), int(end)
+            local_episode_indices = episode_indices[start:end]
+            ordered_episodes = list(dict.fromkeys(local_episode_indices))
+            keep_count = int(len(ordered_episodes) * episode_fraction)
+            keep_count = max(1, min(keep_count, len(ordered_episodes)))
+            keep_episodes = set(ordered_episodes[:keep_count])
+            sample_indices.extend(
+                start + offset
+                for offset, episode in enumerate(local_episode_indices)
+                if episode in keep_episodes)
+
+        if not sample_indices:
+            raise ValueError('No samples left after applying episode split.')
+        return np.asarray(sample_indices, dtype=np.int64)
+
+    def _resolve_index(self, index: int) -> int:
+        sample_index = index % len(self.sample_indices)
+        return int(self.sample_indices[sample_index])
+
     def _rand_another(self):
         """Randomly select another index from the dataset."""
-        return np.random.randint(0, len(self.dataset))
+        return int(self.sample_indices[np.random.randint(
+            0, len(self.sample_indices))])
 
     def _get_dataset_index(self, index: int) -> int:
         """Get which dataset in data_root list the index belongs to.
@@ -150,21 +275,38 @@ class ParquetDataset(Dataset):
             self.dataset_cumulative_sizes, index, side='right') - 1
         return dataset_idx
 
+    def _get_task_name(self, dataset_idx: int, index: int) -> str:
+        task_idx = self.dataset[index]['task_index']
+        if task_idx < 0 or task_idx >= len(self.tasks[dataset_idx]):
+            return 'empty'
+        return self.tasks[dataset_idx][task_idx].get('task', 'empty')
+
+    def _invalid_start_index(self, index: int, dataset_idx: int,
+                             data: Dict[str, Any]) -> bool:
+        if self._get_task_name(dataset_idx, index) in ('empty', 'static'):
+            return True
+
+        first_action_index = index + self.window_start_idx
+        if first_action_index == index:
+            return False
+        if not self._same_episode_and_dataset(first_action_index, dataset_idx,
+                                              data):
+            return True
+        return self._get_task_name(dataset_idx,
+                                   first_action_index) in ('empty', 'static')
+
+    def _same_episode_and_dataset(self, index: int, dataset_idx: int,
+                                  data: Dict[str, Any]) -> bool:
+        return (index < len(self.dataset) and data['episode_index']
+                == self.dataset[index]['episode_index']
+                and self._get_dataset_index(index) == dataset_idx)
+
     def __getitem__(self, index, dataset_statistics):
+        index = self._resolve_index(index)
         data = self.dataset[index]
         # Determine which dataset the data belongs to
         dataset_idx = self._get_dataset_index(index)
-        while (index == len(self.dataset) - 1
-               or self.dataset[index]['episode_index'] !=
-               self.dataset[index + 1]['episode_index']
-               or self._get_dataset_index(index + 1) != dataset_idx or
-               self.tasks[dataset_idx][self.dataset[index +
-                                                    1]['task_index']]['task']
-               == 'empty' or
-               self.tasks[dataset_idx][self.dataset[index +
-                                                    1]['task_index']]['task']
-               == 'static'):
-
+        while self._invalid_start_index(index, dataset_idx, data):
             index = self._rand_another()
             data = self.dataset[index]
             # Recalculate dataset_idx
@@ -173,37 +315,27 @@ class ParquetDataset(Dataset):
         action_masks = list()
         window_idx = self.window_start_idx
         while len(actions) < self.action_window_size:
-            if (index + window_idx < len(self.dataset)
-                    and data['episode_index']
-                    == self.dataset[index + window_idx]['episode_index']
-                    and  # noqa: E501
-                    self._get_dataset_index(index + window_idx) == dataset_idx
-                    and  # noqa: E501
-                    self.tasks[dataset_idx][self.dataset[index + window_idx]
-                                            ['task_index']]['task'] != 'empty'
-                    and  # noqa: E501
-                    self.tasks[dataset_idx][self.dataset[index + window_idx]
-                                            ['task_index']]['task'] !=
-                    'static'):  # noqa: E501
+            action_index = index + window_idx
+            valid_window_index = self._same_episode_and_dataset(
+                action_index, dataset_idx, data)
+            action_task = (
+                self._get_task_name(dataset_idx, action_index)
+                if valid_window_index else None)
+            if valid_window_index and action_task not in ('empty', 'static'):
                 if self.use_delta:
-                    actions.append(
-                        np.array(self.dataset[index +
-                                              window_idx][self.action_key]) -
-                        np.array(self.dataset[index + window_idx -
-                                              1][self.action_key]).tolist())
+                    actions.append((
+                        np.array(self.dataset[action_index][self.action_key]) -
+                        np.array(self.dataset[action_index -
+                                              1][self.action_key])).tolist())
                 else:
-                    actions.append(self.dataset[index +
-                                                window_idx][self.action_key])
+                    actions.append(self.dataset[action_index][self.action_key])
                 action_masks.append(1)
-            elif index + window_idx >= len(
-                    self.dataset) or self.tasks[dataset_idx][self.dataset[
-                        index + window_idx]['task_index']]['task'] == 'empty':
+            elif action_task == 'empty':
                 for _ in range(self.action_window_size - len(actions)):
                     actions.append(actions[-1])
                     action_masks.append(0)
                 break
-            elif self.tasks[dataset_idx][self.dataset[index + window_idx]
-                                         ['task_index']]['task'] == 'static':
+            elif action_task == 'static':
                 window_idx += 1
                 continue
             else:
@@ -218,7 +350,7 @@ class ParquetDataset(Dataset):
             frame_timestamps = [data['timestamp']]
             frame_masks = [1]
             for fi in range(1, self.frame_window_size):
-                future_idx = index + fi
+                future_idx = index + fi * self.frame_sample_stride
                 if (future_idx < len(self.dataset)
                         and self.dataset[future_idx]['episode_index']
                         == data['episode_index'] and
@@ -236,8 +368,9 @@ class ParquetDataset(Dataset):
         data['stats'] = dataset_statistics[self.statistic_name]
         data['actions'] = np.array(actions, dtype=np.float32)
         data['action_masks'] = np.array(action_masks, dtype=np.float32)
-        data['task_description'] = self.tasks[dataset_idx][data['task_index']][
-            'task']  # noqa: E501
+        if self.expose_index:
+            data['index'] = np.array(index, dtype=np.int64)
+        data['task_description'] = self._get_task_name(dataset_idx, index)
         data['data_root'] = self.data_root_path[dataset_idx]
         for transform in self.transforms:
             data = transform(data)
@@ -245,7 +378,7 @@ class ParquetDataset(Dataset):
         return data
 
     def __len__(self):
-        return len(self.dataset)
+        return self.effective_length
 
         # Additional initialization can be added here if needed.
 
@@ -254,8 +387,7 @@ class ParquetDataset(Dataset):
 class LiberoParquetEvalDataset:
     """Evaluation dataset pipeline for Libero using Parquet-style transforms.
 
-    This mirrors the behavior of `LiberoEvalDataset` in `rlds_dataset.py`,
-    but composes processing via a list of transforms similar to
+    This composes Libero eval processing via a list of transforms similar to
     `ParquetDataset`.
 
     Args:

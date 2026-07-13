@@ -195,10 +195,8 @@ train_dataloader = dict(
 
 runner = dict(
     type='FSDPTrainRunner',
-    stage='vla-full-train',
     max_epochs=3,
-    learning_rate=2e-5,
-    weight_decay=0.0,
+    optimizer=dict(lr=2e-5, type='AdamW', weight_decay=0.0),
     max_grad_norm=1.0,
     sharding_strategy='no-shard',
     collator=dict(
@@ -221,8 +219,10 @@ runner = dict(
         run_dir='work_dirs',
         grad_accumulation_steps=1,
         window_size=1),
-    lr_scheduler_type='linear-warmup+cosine-decay',
-    warmup_ratio=0.1,
+    lr_scheduler=dict(
+        type='linear-warmup+cosine-decay',
+        warmup_ratio=0.1,
+    ),
     enable_gradient_checkpointing=False,
     enable_mixed_precision_training=True,
     mixed_precision_dtype='bf16',
